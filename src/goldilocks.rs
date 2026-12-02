@@ -58,19 +58,35 @@ pub fn private_to_public(pk: &PrivateKey) -> PublicKey {
     secret_to_public(&private_to_secret(pk))
 }
 
-pub fn sign_by_private(pk: &PrivateKey, message: &[u8]) -> [u8; 114] {
+/// Splits a regular (RFC 8032 seed) private key into its clamped secret scalar bytes and the
+/// nonce prefix: `SHAKE256(pk, 114)`, first half clamped.
+fn expand_private(pk: &PrivateKey) -> ([u8; 57], [u8; 57]) {
     let mut secret: [u8; 114] = [0; 114];
     sha3(pk, &mut secret);
     clamp(&mut secret);
     let mut sk: [u8; 57] = [0; 57];
     sk.clone_from_slice(&secret[0..57]);
-    let sec = decode_long(&sk);
     let mut seed: [u8; 57] = [0; 57];
     seed.clone_from_slice(&secret[57..114]);
-    let point = point_by_secret(&sk);
+    (sk, seed)
+}
+
+/// Common EdDSA signing core.
+///
+/// `clamped_secret` is the clamped secret scalar, `nonce_seed` the bytes hashed with the message
+/// to derive the nonce, and `public` the encoded public key of `clamped_secret`.
+/// `public` MUST correspond to `clamped_secret`: the nonce does not depend on it, so two
+/// signatures of one message under different `public` values reveal the secret scalar.
+fn sign_core(
+    clamped_secret: &[u8; 57],
+    nonce_seed: &[u8],
+    public: &PublicKey,
+    message: &[u8],
+) -> [u8; 114] {
+    let sec = decode_long(clamped_secret);
 
     let mut nonce: [u8; 114] = [0; 114];
-    let mut v1: Vec<u8> = seed.to_vec();
+    let mut v1: Vec<u8> = nonce_seed.to_vec();
     v1.append(&mut message.to_vec());
     hash_with_dom(&mut v1, &mut nonce);
     let nonce_scalar = decode_long(&nonce);
@@ -81,7 +97,7 @@ pub fn sign_by_private(pk: &PrivateKey, message: &[u8]) -> [u8; 114] {
 
     let mut challenge: [u8; 114] = [0; 114];
     let mut h = nonce_point.to_vec();
-    h.append(&mut point.eddsa_like_encode().to_vec());
+    h.extend_from_slice(public);
     h.append(&mut message.to_vec());
     hash_with_dom(&mut h, &mut challenge);
 
@@ -96,6 +112,12 @@ pub fn sign_by_private(pk: &PrivateKey, message: &[u8]) -> [u8; 114] {
     result
 }
 
+pub fn sign_by_private(pk: &PrivateKey, message: &[u8]) -> [u8; 114] {
+    let (sk, seed) = expand_private(pk);
+    let public = point_by_secret(&sk).eddsa_like_encode();
+    sign_core(&sk, &seed, &public, message)
+}
+
 pub fn sign_with_secret_and_nonce(
     secret: &PrivateKey,
     n: &PrivateKey,
@@ -103,35 +125,29 @@ pub fn sign_with_secret_and_nonce(
 ) -> [u8; 114] {
     let mut s1 = *secret;
     clamp(&mut s1);
-    let sec = decode_long(&s1);
+    let public = point_by_secret(secret).eddsa_like_encode();
+    sign_core(&s1, n, &public, message)
+}
 
-    let pub_point = point_by_secret(secret);
-
-    let mut nonce: [u8; 114] = [0; 114];
-    let mut v1: Vec<u8> = n.to_vec();
-    v1.append(&mut message.to_vec());
-    hash_with_dom(&mut v1, &mut nonce);
-    let nonce_scalar = decode_long(&nonce);
-    let mut nonce_scalar2 = nonce_scalar;
-    nonce_scalar2 = halve(nonce_scalar2);
-    nonce_scalar2 = halve(nonce_scalar2);
-    let nonce_point = precomputed_scalar_mul(nonce_scalar2).eddsa_like_encode();
-
-    let mut challenge: [u8; 114] = [0; 114];
-    let mut h = nonce_point.to_vec();
-    h.append(&mut pub_point.eddsa_like_encode().to_vec());
-    h.append(&mut message.to_vec());
-    hash_with_dom(&mut h, &mut challenge);
-
-    let mut challenge_scalar = decode_long(&challenge);
-    challenge_scalar = scalar::mul(&challenge_scalar, &sec);
-    challenge_scalar = scalar::add(&challenge_scalar, &nonce_scalar);
-
-    let mut result: [u8; 114] = [0; 114];
-    result[0..57].copy_from_slice(&nonce_point);
-    result[57..114].copy_from_slice(&encode(&challenge_scalar));
-
-    result
+/// Same as [`ed448_sign`], but reuses an already derived public key instead of recomputing it
+/// (which would run the secret scalar through a scalar multiplication on every signature).
+///
+/// `public` MUST equal `ed448_derive_public(pk)`. Passing any other value leaks the secret scalar
+/// (see [`sign_core`]), which is why this is crate-private: it is only called by `SigningKey`,
+/// whose verifying key is always derived from its secret key at construction.
+pub(crate) fn ed448_sign_with_public(
+    pk: &PrivateKey,
+    public: &PublicKey,
+    message: &[u8],
+) -> [u8; 114] {
+    if pk[57 - 1] & 0x80 == 0x00 {
+        let (sk, seed) = expand_private(pk);
+        sign_core(&sk, &seed, public, message)
+    } else {
+        let mut digest = *pk;
+        clamp(&mut digest);
+        sign_core(&digest, &digest, public, message)
+    }
 }
 
 pub fn ed448_derive_public(pk: &PrivateKey) -> PublicKey {
@@ -289,6 +305,27 @@ mod tests {
         pubk = ed448_derive_public(&pk);
         exp = hex_to_private_key("3cba3b2560c2779170ce5947f55bf73b93a1dd51d99b0b483ed0cfb5a9bb8409830c0f96068c799dbc6a28ca6bc1aad95d0387c36a731d7800");
         assert_eq!(pubk, exp);
+    }
+
+    #[test]
+    pub fn test_sign_with_cached_public_matches_ed448_sign() {
+        // Both key types: high bit of byte 56 clear (RFC seed) and set (secret/HD key).
+        for i in 0u8..16 {
+            let mut pk: PrivateKey = [0; 57];
+            sha3(&[i], &mut pk);
+            if i % 2 == 0 {
+                pk[56] &= 0x7f;
+            } else {
+                pk[56] |= 0x80;
+            }
+            let public = ed448_derive_public(&pk);
+            for len in [0usize, 1, 32, 57, 200] {
+                let message: Vec<u8> = (0..len).map(|b| b as u8 ^ i).collect();
+                let expected = ed448_sign(&pk, &message);
+                assert_eq!(ed448_sign_with_public(&pk, &public, &message), expected);
+                assert_eq!(ed448_verify(&public, &expected, &message), Ok(true));
+            }
+        }
     }
 
     #[test]

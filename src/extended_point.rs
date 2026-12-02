@@ -622,8 +622,8 @@ pub fn precomputed_scalar_mul(s: Scalar) -> TwistedExtendedPoint {
             tab ^= invert as Word;
             tab &= (1 << (DECAF_COMB_TEETH - 1)) - 1;
 
-            let index = (j << (DECAF_COMB_TEETH - 1)) + (tab as usize);
-            np = DECAF_PRECOMP_TABLE.lookup(index);
+            // `tab` depends on secret scalar bits: constant-time lookup within comb `j`.
+            np = DECAF_PRECOMP_TABLE.lookup(j, tab);
             np.conditional_negate(&(invert as Word));
             if i != (DECAF_COMB_SPACING - 1) || j != 0 {
                 p.add_niels_to_extended(&np, (j == DECAF_COMB_NUMBER - 1) && (i != 0));

@@ -13,7 +13,7 @@ mod karatsuba_square_32;
 mod scalar;
 
 use crate::errors::LibgoldilockErrors;
-use goldilocks::{ed448_derive_public, ed448_sign, hex_to_private_key};
+use goldilocks::{ed448_derive_public, ed448_sign_with_public, hex_to_private_key};
 use rand::{CryptoRng, Rng};
 use serdect::serde::{de, ser, Deserialize, Serialize};
 
@@ -158,7 +158,9 @@ impl PrehashSigner<Signature> for SigningKey {
     fn sign_prehash(&self, prehash: &[u8]) -> Result<Signature, LibgoldilockErrors> {
         // `prehash` is signed as ordinary message bytes. This intentionally matches corebc's
         // wallet contract and is not RFC8032 Ed448ph.
-        let sig = ed448_sign(&self.secret_key.key, prehash);
+        // The verifying key is always derived from the secret key when a SigningKey is built,
+        // so it can be reused here instead of recomputing it on every signature.
+        let sig = ed448_sign_with_public(&self.secret_key.key, &self.verifying_key.key, prehash);
         let mut sig_with_private_key: [u8; 171] = [0; 171];
         sig_with_private_key[0..114].copy_from_slice(&sig);
         sig_with_private_key[114..171].copy_from_slice(&self.verifying_key.key);
@@ -318,5 +320,24 @@ mod tests {
             &prehash
         )
         .is_ok());
+    }
+
+    #[test]
+    fn test_sign_prehash_matches_ed448_sign_for_both_key_types() {
+        // Signing with the cached verifying key must give exactly the same bytes as the
+        // stand-alone ed448_sign, for regular (bit clear) and secret/HD (bit set) keys.
+        for key_hex in [
+            "010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
+            "010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010181",
+        ] {
+            let key = SigningKey::from_str(key_hex);
+            for message in [&b""[..], b"abc", &[0x5a; 200][..]] {
+                let signature = key.sign_prehash(message).unwrap();
+                assert_eq!(
+                    &signature.as_slice()[0..114],
+                    &crate::goldilocks::ed448_sign(&key.to_bytes(), message)[..]
+                );
+            }
+        }
     }
 }

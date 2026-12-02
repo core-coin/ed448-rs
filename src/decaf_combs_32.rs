@@ -1,20 +1,56 @@
-use crate::{extended_point::TwistedNiels, scalar::Scalar};
+use crate::{
+    constants32::{Word, DECAF_COMB_NUMBER, DECAF_COMB_TEETH, N_LIMBS, WORD_BITS},
+    extended_point::TwistedNiels,
+    scalar::Scalar,
+};
 
-const TABLE_SIZE: usize = 80;
+/// Number of entries per comb: `2^(teeth - 1)`.
+const COMB_BLOCK: usize = 1 << (DECAF_COMB_TEETH - 1);
+const TABLE_SIZE: usize = DECAF_COMB_NUMBER * COMB_BLOCK;
+const _: () = assert!(TABLE_SIZE == 80);
 
 pub struct DecafPrecompTable {
     pub base: [TwistedNiels; TABLE_SIZE],
     pub scalar_adjustment: Scalar,
 }
 
+/// Returns `Word::MAX` if `index == current`, `0` otherwise, without branching.
+#[inline(always)]
+fn select_mask(index: Word, current: Word) -> Word {
+    let diff = index ^ current;
+    // 1 if diff != 0, 0 if diff == 0.
+    let nonzero = (diff | diff.wrapping_neg()) >> (WORD_BITS - 1);
+    // black_box keeps the optimizer from turning the mask back into a branch.
+    core::hint::black_box(nonzero ^ 1).wrapping_neg()
+}
+
 impl DecafPrecompTable {
-    pub fn lookup(&self, i: usize) -> TwistedNiels {
-        // NOT CONSTANT TIME!!!
-        self.base[i].clone()
+    /// Constant-time lookup of entry `tab` (`0..16`) in comb `comb`.
+    ///
+    /// `tab` is derived from secret scalar bits, so every entry of the comb's block is read and
+    /// combined with a mask; the memory access pattern depends only on `comb`, which is a public
+    /// loop counter. Equivalent to `constant_time_lookup` in libgoldilocks and
+    /// `decafBaseTable64.lookup64` in the Go implementation.
+    pub fn lookup(&self, comb: usize, tab: Word) -> TwistedNiels {
+        let start = comb * COMB_BLOCK;
+        let mut out = TwistedNiels::new();
+
+        for (i, entry) in self.base[start..start + COMB_BLOCK].iter().enumerate() {
+            let mask = select_mask(tab, i as Word);
+            for l in 0..N_LIMBS {
+                out.a[l] |= mask & entry.a[l];
+                out.b[l] |= mask & entry.b[l];
+                out.c[l] |= mask & entry.c[l];
+            }
+        }
+
+        out
     }
 }
 
-pub const DECAF_PRECOMP_TABLE: DecafPrecompTable = DecafPrecompTable {
+// `static` rather than `const`: a `const` is inlined at every use site, which would copy the
+// whole ~15 KiB table onto the stack on each lookup.
+pub static DECAF_PRECOMP_TABLE: DecafPrecompTable = DecafPrecompTable {
     base: [
         //0
         TwistedNiels {
@@ -1462,3 +1498,31 @@ pub const DECAF_PRECOMP_TABLE: DecafPrecompTable = DecafPrecompTable {
         0x00000008, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
     ],
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn constant_time_lookup_matches_direct_index() {
+        for comb in 0..DECAF_COMB_NUMBER {
+            for tab in 0..COMB_BLOCK {
+                assert_eq!(
+                    DECAF_PRECOMP_TABLE.lookup(comb, tab as Word),
+                    DECAF_PRECOMP_TABLE.base[comb * COMB_BLOCK + tab],
+                    "comb {comb}, tab {tab}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn select_mask_is_all_ones_only_on_match() {
+        for a in [0u32, 1, 7, 15, 16, u32::MAX] {
+            for b in [0u32, 1, 7, 15, 16, u32::MAX] {
+                let expected = if a == b { Word::MAX } else { 0 };
+                assert_eq!(select_mask(a, b), expected, "{a} vs {b}");
+            }
+        }
+    }
+}
